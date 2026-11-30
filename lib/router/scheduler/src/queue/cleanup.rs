@@ -1,17 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Releasing bookings: the handles and leases callers hold, the cleanup queue their drops
-//! feed, and the actor's drain of it.
+//! Releasing bookings: the handles and leases callers hold, the cleanup queue a dropped lease
+//! feeds, and the actor's drain of it.
 
 use super::*;
-
-#[derive(Debug)]
-pub(super) enum SchedulerCleanupTarget {
-    AdmissionLifecycle(Arc<AdmissionLifecycleTransfer>),
-    Booking(SchedulerBookingDescriptor),
-    ExpiredBooking(SchedulerBookingDescriptor),
-}
 
 #[derive(Debug)]
 pub(super) enum AdmissionLifecycleState {
@@ -70,19 +63,20 @@ impl AdmissionLifecycleTransfer {
     }
 }
 
+/// The leases dropped while the actor may still be admitting their requests.
 #[derive(Default)]
 pub(super) struct AdmissionCleanup {
-    dirty: SegQueue<SchedulerCleanupTarget>,
+    dirty: SegQueue<Arc<AdmissionLifecycleTransfer>>,
     pending: AtomicBool,
 }
 
 impl AdmissionCleanup {
-    pub(super) fn enqueue(&self, target: SchedulerCleanupTarget) -> bool {
-        self.dirty.push(target);
+    pub(super) fn enqueue(&self, transfer: Arc<AdmissionLifecycleTransfer>) -> bool {
+        self.dirty.push(transfer);
         !self.pending.swap(true, AtomicOrdering::AcqRel)
     }
 
-    fn drain(&self) -> Vec<SchedulerCleanupTarget> {
+    fn drain(&self) -> Vec<Arc<AdmissionLifecycleTransfer>> {
         if !self.pending.load(AtomicOrdering::Acquire) {
             return Vec::new();
         }
@@ -92,8 +86,8 @@ impl AdmissionCleanup {
         // must preserve wake correctness and be benchmarked.
         let mut dirty = Vec::new();
         loop {
-            while let Some(target) = self.dirty.pop() {
-                dirty.push(target);
+            while let Some(transfer) = self.dirty.pop() {
+                dirty.push(transfer);
             }
             self.pending.store(false, AtomicOrdering::Release);
             if self.dirty.is_empty() {
@@ -104,33 +98,20 @@ impl AdmissionCleanup {
     }
 }
 
-fn enqueue_cleanup_entry(
-    cleanup: &AdmissionCleanup,
-    actor_tx: &mpsc::Sender<AdmissionCommand>,
-    target: SchedulerCleanupTarget,
-) {
-    if !cleanup.enqueue(target) {
-        return;
-    }
-    match actor_tx.try_send(AdmissionCommand::Cleanup) {
-        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-        Err(mpsc::error::TrySendError::Closed(_)) => {
-            // No actor remains to consume destructor-only cleanup.
-            cleanup.drain();
-        }
-    }
-}
-
-/// Cloneable non-blocking ingress for attempt-scoped scheduler cleanup.
+/// Releases attempt-scoped scheduler bookings. Every method applies the release on the
+/// caller's task before it returns, and wakes the actor when capacity changed.
+// TODO(1.10): the `enqueue` names and `SchedulerCleanupAck` date from when the actor applied
+// every release. Rename the four methods to `release` and `expire` and delete the ack when
+// the pre-split import paths in `dynamo_kv_router::compat` are removed.
 #[derive(Clone)]
 pub struct SchedulerBookingCleanup {
-    cleanup: Arc<AdmissionCleanup>,
-    actor_tx: mpsc::Sender<AdmissionCommand>,
     direct_release: DirectBookingRelease,
 }
 
+/// Frees a booking on the calling task, or with `true` expires it, which publishes no replica
+/// `Free`, and records the capacity change for the actor.
 pub(super) type DirectBookingRelease =
-    Arc<dyn Fn(&SchedulerBookingDescriptor) -> Result<(), SequenceError> + Send + Sync>;
+    Arc<dyn Fn(&SchedulerBookingDescriptor, bool) -> Result<(), SequenceError> + Send + Sync>;
 
 /// The scheduler's acknowledgement of an enqueued booking release; `wait` resolves with
 /// the release outcome.
@@ -153,23 +134,34 @@ impl SchedulerCleanupAck {
 }
 
 impl SchedulerBookingCleanup {
-    fn enqueue_entry(&self, target: SchedulerCleanupTarget) {
-        enqueue_cleanup_entry(&self.cleanup, &self.actor_tx, target);
+    /// Releases `booking` for a caller that takes no result, and logs a failure.
+    fn release(&self, booking: &SchedulerBookingDescriptor, expired: bool) {
+        if let Err(error) = (self.direct_release)(booking, expired) {
+            tracing::error!(
+                request_id = %booking.request_id,
+                worker = ?booking.worker,
+                attempt_id = %booking.attempt_id,
+                expired,
+                %error,
+                "Failed to release scheduler booking without an acknowledgement"
+            );
+        }
     }
 
     pub fn enqueue(&self, booking: SchedulerBookingDescriptor) {
-        self.enqueue_entry(SchedulerCleanupTarget::Booking(booking));
+        self.release(&booking, false);
     }
 
+    /// Expires the booking on this router only: no replica `Free` is published.
     pub fn enqueue_expired(&self, booking: SchedulerBookingDescriptor) {
-        self.enqueue_entry(SchedulerCleanupTarget::ExpiredBooking(booking));
+        self.release(&booking, true);
     }
 
     /// Apply explicit release now. The acknowledgement covers the mutation and
     /// capacity notification; pending admission runs asynchronously.
     pub fn enqueue_acknowledged(&self, booking: SchedulerBookingDescriptor) -> SchedulerCleanupAck {
         SchedulerCleanupAck {
-            response: (self.direct_release)(&booking),
+            response: (self.direct_release)(&booking, false),
         }
     }
 
@@ -182,7 +174,8 @@ impl SchedulerBookingCleanup {
 }
 
 /// A booking whose release this handle owns until `commit` hands it over.
-/// Dropping an armed handle frees the booking through the scheduler's cleanup queue.
+/// Dropping an armed handle frees the booking on the dropping task, so never drop one while
+/// holding a slot tracker lock or inside a `SequencePublisher` callback.
 #[must_use]
 pub struct BookingHandle {
     pub(super) booking: SchedulerBookingDescriptor,
@@ -216,17 +209,14 @@ impl BookingHandle {
     /// This does not wait for the actor to recheck pending admissions.
     pub async fn release(mut self) -> Result<(), SequenceError> {
         self.armed = false;
-        self.cleanup
-            .enqueue_acknowledged(self.booking.clone())
-            .wait()
-            .await
+        (self.cleanup.direct_release)(&self.booking, false)
     }
 }
 
 impl Drop for BookingHandle {
     fn drop(&mut self) {
         if self.armed {
-            self.cleanup.enqueue(self.booking.clone());
+            self.cleanup.release(&self.booking, false);
         }
     }
 }
@@ -274,14 +264,18 @@ impl Drop for RequestLifecycleLease {
         let Some(transfer) = self.transfer.take() else {
             return;
         };
-        if !transfer.is_armed() {
+        // The actor may still be admitting the request, so the release is the actor's: it
+        // removes the queued entry, or frees the booking it made meanwhile.
+        if !transfer.is_armed() || !self.cleanup.enqueue(transfer) {
             return;
         }
-        enqueue_cleanup_entry(
-            &self.cleanup,
-            &self.actor_tx,
-            SchedulerCleanupTarget::AdmissionLifecycle(transfer),
-        );
+        match self.actor_tx.try_send(AdmissionCommand::Cleanup) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                // No actor remains to consume destructor-only cleanup.
+                self.cleanup.drain();
+            }
+        }
     }
 }
 
@@ -308,8 +302,6 @@ impl<
 
     pub fn booking_cleanup(&self) -> SchedulerBookingCleanup {
         SchedulerBookingCleanup {
-            cleanup: Arc::clone(&self.cleanup),
-            actor_tx: self.admission_tx.clone(),
             direct_release: Arc::clone(&self.direct_release),
         }
     }
@@ -340,44 +332,33 @@ impl<
         let mut made_ready = false;
         let mut removed_ready_head = false;
         let mut unmanaged_request_ids = HashSet::new();
-        for target in dirty {
+        for transfer in dirty {
             // A lease dropped while its request waits names the queued entry to remove; one
-            // dropped after booking, like a handle, names the booking to release.
-            let (booking, expired) = match target {
-                SchedulerCleanupTarget::AdmissionLifecycle(transfer) => {
-                    match transfer.take_state() {
-                        AdmissionLifecycleState::Pending { request_id } => {
-                            unmanaged_request_ids.insert(request_id);
-                            continue;
-                        }
-                        AdmissionLifecycleState::Booking(booking) => (booking, false),
-                        AdmissionLifecycleState::Unarmed { .. }
-                        | AdmissionLifecycleState::Disarmed => continue,
-                    }
+            // dropped after the actor booked the request names the booking to release.
+            let booking = match transfer.take_state() {
+                AdmissionLifecycleState::Pending { request_id } => {
+                    unmanaged_request_ids.insert(request_id);
+                    continue;
                 }
-                SchedulerCleanupTarget::Booking(booking) => (booking, false),
-                SchedulerCleanupTarget::ExpiredBooking(booking) => (booking, true),
+                AdmissionLifecycleState::Booking(booking) => booking,
+                AdmissionLifecycleState::Unarmed { .. } | AdmissionLifecycleState::Disarmed => {
+                    continue;
+                }
             };
             let SchedulerBookingDescriptor {
                 request_id,
                 worker,
                 attempt_id,
             } = &booking;
-            let now = Instant::now();
-            let result = if expired {
-                self.slots
-                    .expire_if_booking(request_id, *worker, *attempt_id, now)
-            } else {
-                self.slots
-                    .free_if_booking(request_id, *worker, *attempt_id, now)
-            };
-            match result {
+            match self
+                .slots
+                .free_if_booking(request_id, *worker, *attempt_id, Instant::now())
+            {
                 Ok(outcome) => made_ready |= outcome.is_applied(),
                 Err(error) => tracing::error!(
                     %request_id,
                     ?worker,
                     %attempt_id,
-                    expired,
                     %error,
                     "Failed to release scheduler booking from the cleanup queue"
                 ),
