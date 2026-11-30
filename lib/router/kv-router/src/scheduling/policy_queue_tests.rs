@@ -1741,7 +1741,7 @@ fn a_recheck_reasks_every_blocked_lane_in_order() {
     assert_eq!(drain_all(&mut queue), ["host-1"]);
     queue.recheck_worker(worker_1);
     assert_eq!(drain_all(&mut queue), ["worker-1", "soft-1"]);
-    queue.recheck_affinity_target(worker_2.into());
+    queue.recheck_lane(QueueLane::Affinity(worker_2.into()));
     assert_eq!(drain_all(&mut queue), ["soft-2"]);
     queue.recheck_worker(worker_2);
     assert_eq!(drain_all(&mut queue), ["worker-2"]);

@@ -20,8 +20,7 @@ impl<
     P: SequencePublisher + 'static,
     C: WorkerConfigLike + Send + Sync + 'static,
     Sel: WorkerSelector<C> + Send + 'static,
-    RF: OverlapScoresRefresh + Send + Sync + 'static,
-> SchedulerQueueActor<P, C, Sel, RF>
+> SchedulerQueueActor<P, C, Sel>
 {
     /// Returns whether ready work may have changed: the request entered the queue or was booked,
     /// or the expiry it ran exposed a class head.
@@ -117,7 +116,8 @@ impl<
             lifecycle_transfer: lifecycle_transfer.clone(),
             enqueue_at: decay_now,
             due_at,
-            block_hashes,
+            refresh: RefCell::new(HeadRefresh::new(block_hashes)),
+            lane: placement,
             enqueue_turn: self.turn_prepared.turn(),
             gate_target: Cell::new(None),
         };
@@ -127,8 +127,8 @@ impl<
         {
             return exposed;
         }
-        if let QueueLane::Affinity(target) = placement {
-            self.pending.recheck_affinity_target(target);
+        if matches!(placement, QueueLane::Affinity(_)) {
+            self.pending.recheck_lane(placement);
         }
         if let Some(transfer) = lifecycle_transfer {
             transfer.arm_pending();
@@ -156,9 +156,7 @@ impl<
         let mut exposed = self.expire_due_classes(now);
         let priority_jump = queued.request.caller_hints.priority_jump;
         let strict_priority = queued.request.caller_hints.strict_priority;
-        let placement = self
-            .eligibility
-            .lane(&queued.request, queue_metadata.lane_key);
+        let placement = queued.lane;
         let worker_count = self.workers_with_configs.borrow().len();
         loop {
             if due_at.is_some_and(|due_at| due_at <= Instant::now()) {

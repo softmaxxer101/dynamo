@@ -56,6 +56,12 @@ impl CapacityUpdates {
         self.notify.notify_one();
     }
 
+    /// Wake the actor without a capacity hint, for a wake whose sender left its own record
+    /// of what to do: an overlap refresh that ended.
+    pub(super) fn wake(&self) {
+        self.notify.notify_one();
+    }
+
     pub(super) async fn notified(&self) {
         self.notify.notified().await;
     }

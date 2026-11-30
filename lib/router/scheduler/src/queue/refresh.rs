@@ -1,132 +1,197 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The optional overlap refresh of a request that waited in the queue.
+//! The optional overlap refresh of a request that waited in the queue. The request stays
+//! queued while another task reads its scores again, and its lane is held until that ends.
 
 use super::*;
 
-/// Scheduler work that arrives during an optional overlap refresh.
-#[allow(clippy::large_enum_variant)]
-enum RefreshEvent {
-    ClassTimer,
-    Capacity,
-    Command(AdmissionCommand),
+/// Where a queued request's overlap scores stand. Only the actor touches it.
+pub(super) enum HeadRefresh {
+    /// The queue does not refresh this request: it has no refresher or no block hashes.
+    Never,
+    /// Scored when the request was enqueued, from these block hashes.
+    Queued(Vec<LocalBlockHash>),
+    /// A refresh is running. Its task sends the outcome here.
+    Running(oneshot::Receiver<Box<RefreshOutcome>>),
+    /// A refresh ended.
+    Scored(Box<RefreshOutcome>),
 }
 
-/// How the optional overlap refresh of an extracted candidate ended. Every ending but `Finished`
-/// drops the refresh unfinished, and a candidate still dispatched keeps its queued scores. A
-/// transient return value, never stored, so its refreshed scores stay unboxed.
-#[allow(clippy::large_enum_variant)]
-#[derive(Debug)]
-pub(super) enum RefreshEnd {
-    /// The scores to use, or `None` to keep the queued ones.
-    Finished(Option<RefreshedOverlap>),
-    /// The candidate's due time passed first.
-    DueTimePassed,
-    /// The candidate's response closed first.
-    ResponseClosed,
-    /// The caller released the candidate's lifecycle first. The candidate leaves unanswered,
-    /// as a queued entry that cleanup removes does.
-    Released,
-    /// Every command sender is gone. The actor stops once the candidate is settled.
-    Shutdown,
-    /// The refresh outlasted [`OVERLAP_REFRESH_TIMEOUT`].
-    TimedOut,
+/// How a refresh ended.
+pub(super) struct RefreshOutcome {
+    block_hashes: Vec<LocalBlockHash>,
+    /// Refreshed scores the request has not taken yet. `None` when the refresh failed or timed
+    /// out with no earlier refresh to fall back on: the request keeps its queued scores.
+    scores: Option<RefreshedOverlap>,
+    /// When the actor received the outcome. The result ages from that check, not from the
+    /// task's end, so every refresh gets one chance to dispatch, whatever the threshold.
+    scored_at: Instant,
 }
 
-impl<
-    P: SequencePublisher + 'static,
-    C: WorkerConfigLike + Send + Sync + 'static,
-    Sel: WorkerSelector<C> + Send + 'static,
-    RF: OverlapScoresRefresh + Send + Sync + 'static,
-> SchedulerQueueActor<P, C, Sel, RF>
-{
-    /// Runs the optional overlap refresh of an extracted candidate while class timers, capacity
-    /// wakes, and commands are handled, each in a new actor turn. A command applied here is
-    /// answered at once; the drain it calls for is the one that resumes. The candidate has left
-    /// its class queue, so class expiry no longer covers it: the refresh races its own due time.
-    /// That due time, its response closing, its lifecycle cleanup, shutdown, or the refresh
-    /// timeout (see [`OverlapScoresRefresh`]) ends the refresh early.
-    pub(super) async fn refresh_candidate(
-        &mut self,
-        queued: &mut QueuedRequest,
-        decay_now: Instant,
-    ) -> RefreshEnd {
-        let refresher = self.overlap_scores_refresh.clone();
-        // One timeout for the whole refresh: the events handled below never restart it.
-        let refresh = tokio::time::timeout(
-            OVERLAP_REFRESH_TIMEOUT,
-            refresh_overlap(
-                refresher.as_deref(),
-                self.overlap_refresh_after,
-                queued.block_hashes.as_deref(),
-                queued.request.retain_kv_transfer_chain,
-                queued.enqueue_at,
-                decay_now,
-            ),
-        );
-        tokio::pin!(refresh);
-        let capacity_updates = Arc::clone(&self.capacity_updates);
-        let due_at = queued.due_at;
-        loop {
-            let timer = self.next_expiry();
-            let response = &mut queued.request.resp_tx;
-            let event = tokio::select! {
-                biased;
-                refreshed = &mut refresh => {
-                    return refreshed.map_or(RefreshEnd::TimedOut, RefreshEnd::Finished);
+/// What the dispatch check has to do about a head's overlap scores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scores {
+    /// Scored at enqueue and younger than the threshold, or never refreshed.
+    Current,
+    /// Read again by a refresh, and that result still stands.
+    Refreshed,
+    /// At least the threshold old: the head refreshes before it dispatches.
+    Stale,
+    /// A refresh is running.
+    Running,
+}
+
+impl HeadRefresh {
+    pub(super) fn new(block_hashes: Option<Vec<LocalBlockHash>>) -> Self {
+        block_hashes.map_or(Self::Never, Self::Queued)
+    }
+
+    /// The refreshed scores for a request that leaves the queue, if a refresh left any.
+    pub(super) fn take_scores(&mut self) -> Option<RefreshedOverlap> {
+        match self {
+            Self::Scored(outcome) => outcome.scores.take(),
+            _ => None,
+        }
+    }
+}
+
+/// Refreshes the overlap scores of lane heads that waited past the threshold.
+pub(super) struct HeadRefresher {
+    refresher: Arc<dyn OverlapScoresRefresh>,
+    /// Scores this old are read again before the request dispatches.
+    after: Duration,
+    /// The actor's wake channel, which a refresh that ends notifies.
+    wake: Arc<CapacityUpdates>,
+    /// Set by a refresh task as it ends, and taken by [`Self::settle`].
+    ended: Arc<AtomicBool>,
+    /// Whether a refresh was started and `settle` has not yet acted on its end. One runs at
+    /// a time, as when the actor awaited it, so refreshes follow dispatches rather than the
+    /// number of stale heads. Only the actor touches it: a refresh that ends in the middle
+    /// of a drain is not replaced before the head it ran for is asked again.
+    busy: Cell<bool>,
+    /// The lanes to ask again when the refresh ends: its own head's, and those of the heads
+    /// that could not start one meanwhile.
+    waiting: RefCell<FxHashSet<QueueLane>>,
+}
+
+/// Marks a refresh task's end, however it ends, and wakes the actor. A refresher that
+/// panics must not strand the head it holds.
+struct RefreshEnded {
+    ended: Arc<AtomicBool>,
+    wake: Arc<CapacityUpdates>,
+}
+
+impl Drop for RefreshEnded {
+    fn drop(&mut self) {
+        self.ended.store(true, AtomicOrdering::Release);
+        self.wake.wake();
+    }
+}
+
+impl HeadRefresher {
+    pub(super) fn new(
+        refresher: Arc<dyn OverlapScoresRefresh>,
+        after: Duration,
+        wake: Arc<CapacityUpdates>,
+    ) -> Self {
+        Self {
+            refresher,
+            after,
+            wake,
+            ended: Arc::default(),
+            busy: Cell::new(false),
+            waiting: RefCell::default(),
+        }
+    }
+
+    /// Where the head's scores stand at `now`. A refresh that ended is recorded as scored
+    /// at `now`.
+    pub(super) fn scores(&self, queued: &QueuedRequest, now: Instant) -> Scores {
+        let mut refresh = queued.refresh.borrow_mut();
+        if let HeadRefresh::Running(outcome) = &mut *refresh {
+            match outcome.try_recv() {
+                Ok(mut outcome) => {
+                    outcome.scored_at = now;
+                    *refresh = HeadRefresh::Scored(outcome);
                 }
-                _ = async {
-                    if let Some(response) = response {
-                        response.closed().await;
-                    }
-                } => return RefreshEnd::ResponseClosed,
-                _ = async {
-                    if let Some(due_at) = due_at {
-                        tokio::time::sleep_until(due_at).await;
-                    }
-                }, if due_at.is_some() => return RefreshEnd::DueTimePassed,
-                _ = async {
-                    if let Some(timer) = timer {
-                        tokio::time::sleep_until(timer).await;
-                    }
-                }, if timer.is_some() => RefreshEvent::ClassTimer,
-                _ = capacity_updates.notified() => RefreshEvent::Capacity,
-                command = self.commands.next() => match command {
-                    Some(command) => RefreshEvent::Command(command),
-                    None => return RefreshEnd::Shutdown,
-                },
+                Err(oneshot::error::TryRecvError::Empty) => return Scores::Running,
+                // The task ended without an outcome, so the request keeps the scores it has.
+                Err(oneshot::error::TryRecvError::Closed) => *refresh = HeadRefresh::Never,
+            }
+        }
+        let (scored_at, fresh) = match &*refresh {
+            HeadRefresh::Queued(_) => (queued.enqueue_at, Scores::Current),
+            HeadRefresh::Scored(outcome) => (outcome.scored_at, Scores::Refreshed),
+            HeadRefresh::Never | HeadRefresh::Running(_) => return Scores::Current,
+        };
+        if now.saturating_duration_since(scored_at) >= self.after {
+            Scores::Stale
+        } else {
+            fresh
+        }
+    }
+
+    /// Starts a stale head's refresh on its own task and returns whether it did: it does not
+    /// while another head's refresh is running. Either way the head's lane is asked again
+    /// when the running refresh ends. The refresh is bounded by [`OVERLAP_REFRESH_TIMEOUT`],
+    /// counted from here, and the task drops it if the request leaves the queue first.
+    pub(super) fn start(&self, queued: &QueuedRequest) -> bool {
+        self.waiting.borrow_mut().insert(queued.lane);
+        if self.busy.get() {
+            return false;
+        }
+        let mut refresh = queued.refresh.borrow_mut();
+        let (block_hashes, earlier) = match std::mem::replace(&mut *refresh, HeadRefresh::Never) {
+            HeadRefresh::Queued(block_hashes) => (block_hashes, None),
+            HeadRefresh::Scored(outcome) => (outcome.block_hashes, outcome.scores),
+            other => {
+                *refresh = other;
+                return false;
+            }
+        };
+        let (outcome_tx, outcome_rx) = oneshot::channel();
+        *refresh = HeadRefresh::Running(outcome_rx);
+        let refresher = Arc::clone(&self.refresher);
+        let retain_kv_transfer_chain = queued.request.retain_kv_transfer_chain;
+        self.busy.set(true);
+        let ended = RefreshEnded {
+            ended: Arc::clone(&self.ended),
+            wake: Arc::clone(&self.wake),
+        };
+        // The lane is held from now, so the bound counts from now, not from the task's
+        // first poll.
+        let deadline = Instant::now() + OVERLAP_REFRESH_TIMEOUT;
+        tokio::spawn(async move {
+            // Declared before the sender, so it drops after it even when the refresh panics:
+            // the actor it wakes finds the outcome, or the channel closed.
+            let _ended = ended;
+            let mut outcome_tx = outcome_tx;
+            let scores = tokio::select! {
+                scores = tokio::time::timeout_at(
+                    deadline,
+                    refresher.refresh(&block_hashes, retain_kv_transfer_chain),
+                ) => scores.ok().flatten(),
+                _ = outcome_tx.closed() => return,
             };
-            self.turn_prepared.begin_turn();
-            match event {
-                RefreshEvent::ClassTimer => {
-                    self.expire_due_classes(Instant::now());
-                }
-                RefreshEvent::Capacity => {
-                    let cleanup_ready = self.drain_cleanup();
-                    self.recheck_capacity_updates(cleanup_ready.then_some(RecheckScope::All));
-                }
-                RefreshEvent::Command(command) => {
-                    let (drain, reply) = self.apply_command(command, true);
-                    match drain {
-                        Drain::None => {}
-                        Drain::Enqueued => self.recheck_capacity_updates(None),
-                        Drain::Full => self.recheck_capacity_updates(Some(RecheckScope::All)),
-                    }
-                    if let Some(reply) = reply {
-                        reply.send();
-                    }
-                }
+            if scores.is_none() {
+                tracing::debug!("overlap refresh ended without scores");
             }
-            // Cleanup may have released the candidate's own lifecycle. Its caller is gone, and a
-            // booking made now would have no owner to free it.
-            if queued
-                .lifecycle_transfer
-                .as_ref()
-                .is_some_and(|transfer| !transfer.is_armed())
-            {
-                return RefreshEnd::Released;
-            }
+            let _ = outcome_tx.send(Box::new(RefreshOutcome {
+                block_hashes,
+                scores: scores.or(earlier),
+                scored_at: Instant::now(),
+            }));
+        });
+        true
+    }
+
+    /// Once the running refresh has ended, passes each lane that waited on it to `ask` and
+    /// lets the next refresh start. Called before every drain.
+    pub(super) fn settle(&self, ask: impl FnMut(QueueLane)) {
+        if self.ended.swap(false, AtomicOrdering::AcqRel) {
+            self.busy.set(false);
+            self.waiting.borrow_mut().drain().for_each(ask);
         }
     }
 }

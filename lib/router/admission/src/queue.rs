@@ -165,7 +165,7 @@ struct RecheckPlan {
     /// Lanes waiting on these ranks, or on their whole worker, and every session lane: a
     /// rank's capacity changed.
     workers: FxHashSet<WorkerWithDpRank>,
-    /// These lanes exactly: a matching arrival or an affinity target changed.
+    /// These lanes exactly: the host named them ([`PolicyQueue::recheck_lane`]).
     lanes: FxHashSet<LaneId>,
 }
 
@@ -987,7 +987,10 @@ impl<T> PolicyClassQueue<T> {
         is_dispatchable: &mut impl FnMut(usize, &PolicyClassConfig, &T) -> V,
         refiled: &mut Vec<(LaneHead, BlockReason)>,
     ) {
-        if self.shared_blocked.is_empty() || !plan.covers_shared() {
+        // A lane the host named reaches the group when it is one of the group's.
+        let covered = plan.covers_shared()
+            || (plan.lanes.iter()).any(|lane| self.shared_blocked.contains_key(lane));
+        if self.shared_blocked.is_empty() || !covered {
             return;
         }
         if plan.all {
@@ -1352,9 +1355,13 @@ impl<T> PolicyQueue<T> {
         }
     }
 
-    /// An exclusive affinity target changed: the next dispatch re-asks its lane.
-    pub fn recheck_affinity_target(&mut self, target: WorkerAffinityTarget) {
-        let lane = LaneId::Worker(WorkerLane::affinity(target));
+    /// The host has its own reason to ask a lane's head again, such as a changed affinity
+    /// target: the next dispatch re-asks the lane if it is blocked. For a lane in the
+    /// shared-capacity group it re-asks the group's best head, whose answer covers the lane.
+    pub fn recheck_lane(&mut self, lane: QueueLane) {
+        let Some(lane) = lane.key() else {
+            return;
+        };
         for class in &mut self.classes {
             if class.is_blocked(lane) {
                 class.recheck.lanes.insert(lane);
