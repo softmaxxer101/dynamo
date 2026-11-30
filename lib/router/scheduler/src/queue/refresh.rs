@@ -69,7 +69,7 @@ impl<
         let capacity_updates = Arc::clone(&self.capacity_updates);
         let due_at = queued.due_at;
         loop {
-            let timer = self.class_timers.next_deadline();
+            let timer = self.next_expiry();
             let response = &mut queued.request.resp_tx;
             let event = tokio::select! {
                 biased;
