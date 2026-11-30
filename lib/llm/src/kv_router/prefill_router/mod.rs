@@ -323,6 +323,9 @@ struct PrefillBuildContext {
 
 pub(crate) trait PrefillRouterLifecycle: Send + Sync {
     fn set_target(&self, target: Option<WorkerSetTarget>);
+    /// Whether the prefill hop of this router is bound to the group, whatever the state of
+    /// its binding.
+    fn targets_group(&self, group_id: &str, endpoint: &EndpointId) -> bool;
     /// Returns `None` when this router does not target the group, and an empty
     /// set when it targets the endpoint but its binding is not yet available.
     fn available_worker_ids_for(
@@ -335,6 +338,13 @@ pub(crate) trait PrefillRouterLifecycle: Send + Sync {
 impl PrefillRouterLifecycle for PrefillRouter {
     fn set_target(&self, target: Option<WorkerSetTarget>) {
         self.set_target(target);
+    }
+
+    fn targets_group(&self, group_id: &str, endpoint: &EndpointId) -> bool {
+        self.target
+            .lock()
+            .as_ref()
+            .is_some_and(|target| target.matches_group(group_id, endpoint))
     }
 
     fn available_worker_ids_for(
