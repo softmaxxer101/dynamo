@@ -15044,8 +15044,7 @@ mod tests {
     #[cfg(feature = "mm-routing")]
     #[test]
     fn exact_routing_rejects_image_placeholder_count_mismatch() {
-        let model_dir = tempfile::tempdir().unwrap();
-        std::fs::write(model_dir.path().join("preprocessor_config.json"), "{}").unwrap();
+        let model_dir = mm_routing::dmm::tests::qwen3_vl_model_dir();
         let counter = mm_routing::image::ImageRoutingProcessor::try_new(
             "Qwen/Qwen3-VL-2B-Instruct",
             Some("qwen3_vl"),

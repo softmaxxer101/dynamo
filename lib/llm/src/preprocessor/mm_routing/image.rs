@@ -3,9 +3,10 @@
 
 //! Common image-token accounting and placeholder resolution for MM-aware routing.
 //!
-//! Standard model families delegate to the `llm-multimodal` registry. Models
-//! whose routing contract cannot be expressed by that per-image interface use
-//! a focused adapter in this module tree.
+//! The families that `dynamo-multimodal` plans use its planners; the other
+//! standard families delegate to the `llm-multimodal` registry. Models whose
+//! routing contract cannot be expressed by a per-image interface use a focused
+//! adapter in this module tree.
 
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
@@ -19,7 +20,7 @@ use llm_tokenizer::{Decoder, Encoder, Encoding, HuggingFaceTokenizer, SpecialTok
 use crate::tokenizers::traits::Tokenizer as RuntimeTokenizer;
 use dynamo_frontend_protocols::TokenIdType;
 
-use super::{glm5_next, nemotron};
+use super::{dmm, nemotron};
 
 /// No-op `Tokenizer` impl used when a model directory has no `tokenizer.json`
 /// (e.g. Kimi-K2.5 ships `tiktoken.model` instead of an HF fast tokenizer).
@@ -143,6 +144,12 @@ pub(super) trait ImageRoutingBackend: Send + Sync {
 
     fn routing_prompt_kind(&self) -> Option<ImagePromptKind>;
 
+    /// The chat-template image placeholder, when the planner's configuration
+    /// owns it.
+    fn placeholder_token_id(&self) -> Option<TokenIdType> {
+        None
+    }
+
     fn context_budget_prompt(
         &self,
         _formatted_prompt: &str,
@@ -168,9 +175,8 @@ impl ImageRoutingBackend for RegistryImageRoutingBackend {
 
     fn routing_prompt_kind(&self) -> Option<ImagePromptKind> {
         match self.processor.model_name() {
-            "kimi-k3" => Some(ImagePromptKind::KimiK3),
             "inkling" | "kimi-k2.5" | "llama4-vision" | "llava" | "llava-next" | "phi3-vision"
-            | "qwen2-vl" | "qwen3-omni" | "qwen3-vl" => Some(ImagePromptKind::RepeatedPad),
+            | "qwen3-omni" => Some(ImagePromptKind::RepeatedPad),
             _ => None,
         }
     }
@@ -178,10 +184,11 @@ impl ImageRoutingBackend for RegistryImageRoutingBackend {
 
 impl ImageRoutingProcessor {
     /// Returns `Err` when the processor configuration is missing or invalid,
-    /// or no registered processor matches `model_id` / `model_type`. A
-    /// `glm5_next` checkpoint needs `config.json` plus
-    /// `preprocessor_config.json`, or `processor_config.json` when that file
-    /// is absent; every other model needs `preprocessor_config.json`. Callers
+    /// or no registered processor matches `model_id` / `model_type`. A model
+    /// type that `dynamo-multimodal` plans needs `config.json` plus
+    /// `preprocessor_config.json`; `glm5_next` and Kimi-K3 also accept the
+    /// nested `processor_config.json` when that file is absent. Every other
+    /// model needs `preprocessor_config.json`. Callers
     /// should treat the error as "MM-aware routing disabled for this model"
     /// rather than failing the request: the preprocessor logs a warning and
     /// routes by text prefix only.
@@ -193,15 +200,11 @@ impl ImageRoutingProcessor {
     /// Switching to async would cascade through `OpenAIPreprocessor::new`
     /// and every caller of it.
     pub fn try_new(model_id: &str, model_type: Option<&str>, model_dir: &Path) -> Result<Self> {
-        // GLM checkpoints may ship only the nested processor_config.json. Let
-        // the shared registry resolve it before the legacy flat-config path.
-        // Only model_type "glm5_next" takes this path. Other GLM model types
-        // use the legacy path below, which fails without
-        // preprocessor_config.json; the caller then logs why MM-aware
-        // routing is off.
-        if model_type == Some("glm5_next") {
+        // A dynamo-multimodal family never falls back to llm-multimodal: a
+        // configuration its planner refuses turns MM-aware routing off.
+        if let Some(model_type) = model_type.filter(|t| dmm::supports_model_type(t)) {
             return Ok(Self {
-                processor: Box::new(glm5_next::Glm5NextImageRoutingBackend::try_new(model_dir)?),
+                processor: Box::new(dmm::DmmImageRoutingBackend::try_new(model_type, model_dir)?),
                 model_id: model_id.to_string(),
             });
         }
@@ -231,16 +234,21 @@ impl ImageRoutingProcessor {
                 &model_config,
             )?)
         } else {
-            Box::new(RegistryImageRoutingBackend {
-                processor: REGISTRY.find(model_id, model_type).ok_or_else(|| {
-                    anyhow!(
-                        "mm-routing: no image processor registered for model_id={:?} model_type={:?}",
-                        model_id,
-                        model_type
-                    )
-                })?,
-                config,
-            })
+            let processor = REGISTRY.find(model_id, model_type).ok_or_else(|| {
+                anyhow!(
+                    "mm-routing: no image processor registered for model_id={:?} model_type={:?}",
+                    model_id,
+                    model_type
+                )
+            })?;
+            // The name match also catches dynamo-multimodal families under a
+            // model_type alias, where llm-multimodal's counts are wrong.
+            anyhow::ensure!(
+                !matches!(processor.model_name(), "kimi-k3" | "qwen2-vl" | "qwen3-vl"),
+                "mm-routing: only dynamo-multimodal routes the {} family, and it does not plan model_type {model_type:?}",
+                processor.model_name()
+            );
+            Box::new(RegistryImageRoutingBackend { processor, config })
         };
 
         Ok(Self {
@@ -298,6 +306,10 @@ impl ImageRoutingProcessor {
     /// Return the backend-exact prompt shape selected by the processor.
     pub fn routing_prompt_kind(&self) -> Option<ImagePromptKind> {
         self.processor.routing_prompt_kind()
+    }
+
+    pub(crate) fn placeholder_token_id(&self) -> Option<TokenIdType> {
+        self.processor.placeholder_token_id()
     }
 
     /// Tokenize the model-specific processor text used to derive a request-wide
@@ -490,8 +502,9 @@ fn resolve_model_token_with_config(
 /// Built by [`resolve_routing_tokens`]; reads `config.json` and
 /// `tokenizer_config.json` at most once each.
 pub struct RoutingTokens {
-    /// Image-placeholder token id resolved via `ModelProcessorSpec`
-    /// (per-family `config.json` field). `None` disables MM-aware routing.
+    /// Image-placeholder token id from the counter's planner, else resolved
+    /// via `ModelProcessorSpec` (per-family `config.json` field). `None`
+    /// disables MM-aware routing.
     pub image_token_id: Option<TokenIdType>,
     /// Token id the chat template emits per image. Read from `config.json`'s
     /// literal `image_token_id` field, falling back to `image_token_id`
@@ -537,10 +550,14 @@ pub fn resolve_routing_tokens(
     let config = read_json(model_dir, "config.json");
     let tokenizer_config = read_json(model_dir, "tokenizer_config.json");
 
-    let resolved = config
-        .as_ref()
-        .and_then(|c| resolve_model_token_with_config(model_id, model_dir, c));
-    let image_token_id = resolved.as_ref().map(|r| r.token_id);
+    let image_token_id = counter
+        .and_then(ImageRoutingProcessor::placeholder_token_id)
+        .or_else(|| {
+            config
+                .as_ref()
+                .and_then(|c| resolve_model_token_with_config(model_id, model_dir, c))
+                .map(|resolved| resolved.token_id)
+        });
     let chat_placeholder_token_id = config
         .as_ref()
         .and_then(extract_chat_placeholder_from_config)
@@ -786,19 +803,7 @@ mod tests {
 
     #[test]
     fn counter_loads_hf_config_and_counts_known_qwen3_vl_dimensions() {
-        let model_dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            model_dir.path().join("preprocessor_config.json"),
-            serde_json::json!({
-                "patch_size": 16,
-                "merge_size": 2,
-                "min_pixels": 3136,
-                "max_pixels": 12_845_056,
-                "temporal_patch_size": 2
-            })
-            .to_string(),
-        )
-        .unwrap();
+        let model_dir = dmm::tests::qwen3_vl_model_dir();
 
         let counter = ImageRoutingProcessor::try_new_for_runtime(
             "Qwen/Qwen3-VL-2B-Instruct",
@@ -953,9 +958,7 @@ mod tests {
         // Omit Kimi from the identifier so model-name fallback cannot mask
         // missing config-based detection for locally renamed checkpoints.
         for model_type in ["kimi_k3", "kimi_k31"] {
-            let model_dir = tempfile::tempdir().unwrap();
-            write_model_config(model_dir.path(), model_type);
-            std::fs::write(model_dir.path().join("preprocessor_config.json"), "{}").unwrap();
+            let model_dir = dmm::tests::kimi_k3_model_dir(model_type);
             let counter = ImageRoutingProcessor::try_new(
                 "/models/internal-checkpoint",
                 Some(model_type),
@@ -1122,56 +1125,26 @@ mod tests {
     }
 
     #[test]
-    fn explicit_placeholder_keeps_repeated_pad_for_generic_qwen_aliases() {
-        for model_type in ["qwen2_5_vl", "qwen3_6"] {
-            let model_dir = tempfile::tempdir().unwrap();
-            std::fs::write(
-                model_dir.path().join("config.json"),
-                serde_json::json!({
-                    "model_type": model_type,
-                    "image_token_id": 151655
-                })
-                .to_string(),
-            )
-            .unwrap();
-            std::fs::write(model_dir.path().join("preprocessor_config.json"), "{}").unwrap();
-
-            let counter = ImageRoutingProcessor::try_new(
-                "/models/vision-model",
-                Some(model_type),
-                model_dir.path(),
-            )
-            .unwrap();
-            let resolved =
-                resolve_routing_tokens("/models/vision-model", model_dir.path(), Some(&counter));
-
-            assert_eq!(
-                resolved.image_token_id, None,
-                "{model_type} should reproduce the independent ModelRegistry alias gap"
-            );
-            assert_eq!(resolved.chat_placeholder_token_id, Some(151655));
-            assert_eq!(
-                counter.routing_prompt_kind(),
-                Some(ImagePromptKind::RepeatedPad),
-                "{model_type} counter selection should also choose its routing layout"
-            );
-            assert_eq!(
-                resolved.image_prompt_kind,
-                Some(ImagePromptKind::RepeatedPad),
-                "{model_type} should retain exact routing through an explicit placeholder"
-            );
-            assert_eq!(
-                resolve_exact_routing_image_token_id("/models/vision-model", model_dir.path()),
-                Some(151655),
-                "{model_type} should be fully ready through the counter's model_type fallback"
+    fn dynamo_multimodal_families_never_use_llm_multimodal_counts() {
+        let model_dir = dmm::tests::qwen3_vl_model_dir();
+        for (model_id, model_type) in [
+            ("/models/vision-model", Some("qwen3_6")),
+            ("Qwen/Qwen3-VL-2B-Instruct", None),
+            ("moonshotai/Kimi-K3", None),
+        ] {
+            assert!(
+                ImageRoutingProcessor::try_new(model_id, model_type, model_dir.path()).is_err(),
+                "{model_id} {model_type:?}"
             );
         }
     }
 
     #[test]
     fn exact_worker_token_requires_counter_and_prompt_layout() {
-        let model_dir = tempfile::tempdir().unwrap();
-        write_model_config(model_dir.path(), "kimi_k3");
+        let model_dir = dmm::tests::kimi_k3_model_dir("kimi_k3");
+        let preprocessor_config = model_dir.path().join("preprocessor_config.json");
+        let knobs = std::fs::read_to_string(&preprocessor_config).unwrap();
+        std::fs::remove_file(&preprocessor_config).unwrap();
 
         assert_eq!(
             resolve_exact_routing_image_token_id("/models/internal-checkpoint", model_dir.path()),
@@ -1179,14 +1152,15 @@ mod tests {
             "a placeholder alone must not enable worker-side MM key rewriting"
         );
 
-        std::fs::write(model_dir.path().join("preprocessor_config.json"), "{}").unwrap();
+        std::fs::write(&preprocessor_config, knobs).unwrap();
         assert_eq!(
             resolve_exact_routing_image_token_id("/models/internal-checkpoint", model_dir.path()),
             Some(163605)
         );
     }
 
-    /// Coverage table for the VLM families we claim to support. Each row is
+    /// Coverage table for the VLM families that `llm-multimodal` serves; the
+    /// `dynamo-multimodal` families are tested in `dmm.rs`. Each row is
     /// a `(family_label, hf_id, model_type)` triple. A row "passes" when the
     /// upstream registry can match it via either the HF id substring OR the
     /// `model_type` config field. A failure here means either:
@@ -1205,9 +1179,6 @@ mod tests {
                 "Qwen/Qwen3-Omni-30B-A3B-Instruct",
                 "qwen3_omni_moe",
             ),
-            ("Qwen3-VL", "Qwen/Qwen3-VL-2B-Instruct", "qwen3_vl"),
-            ("Qwen2-VL", "Qwen/Qwen2-VL-7B-Instruct", "qwen2_vl"),
-            ("Qwen2.5-VL", "Qwen/Qwen2.5-VL-7B-Instruct", "qwen2_5_vl"),
             (
                 "LLaVA-NeXT",
                 "llava-hf/llava-v1.6-mistral-7b-hf",
@@ -1222,9 +1193,6 @@ mod tests {
             ),
             ("Kimi-K2.5", "moonshotai/Kimi-K2.5-Instruct", "kimi_k2_5"),
             ("Kimi-K2.6", "moonshotai/Kimi-K2.6-Instruct", "kimi_k2_6"),
-            ("Qwen3.5", "Qwen/Qwen3.5-0.8B", "qwen3_5"),
-            ("Qwen3.6", "Qwen/Qwen3.6-35B-A3B", "qwen3_6"),
-            ("Kimi-K3", "moonshotai/Kimi-K3", "kimi_k3"),
             ("Inkling", "/models/inkling", "inkling_mm_model"),
         ];
 
